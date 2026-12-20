@@ -5,32 +5,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { ReadableStream } from 'stream/web';
 import { Transform } from "node:stream";
-import { sanitize, retry, throttleAsync, sleep } from "./utils.js";
+import { pipeline } from "node:stream/promises";
+import { retry, throttleAsync, sleep } from "./utils.js";
+import { BUCKET, encodeStoragePath, loadCollectionDocuments, type ZipDocument } from "./collection-documents.js";
 
 const SUPABASE_URL = process.env.SUPABASE_URL!;
 const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY!;
-const BUCKET = "documents";
-const UPLOADED_BUCKET = "collection-uploaded-documents";
 const TEMP_DIR = "/tmp/zip-worker";
 const HEARTBEAT_INTERVAL = 30_000;
 
 let shuttingDown = false;
 let currentJobId: string | null = null;
-
-type ZipJobStage =
-  | "preparing"
-  | "downloading"
-  | "compressing"
-  | "uploading"
-  | "completed"
-  | "failed";
-
-type ZipDocument = {
-  bucket: typeof BUCKET | typeof UPLOADED_BUCKET;
-  path: string;
-  zipPath: string;
-  size: number;
-};
 
 type ZipJob = {
   id: string;
@@ -80,8 +65,8 @@ async function updateProgress(
     total === 0
       ? 0
       : Math.min(
-        100,
-        Math.floor((processed / total) * 100)
+        90,
+        Math.floor((processed / total) * 90)
       );
 
   await supabase
@@ -95,19 +80,21 @@ async function updateProgress(
     .eq("id", jobId);
 }
 
-async function failJob(jobId: string, error: unknown) {
-  await supabase
-    .from("zip_jobs")
-    .update({
+async function failJob(jobId: string, collectionId: string, error: unknown) {
+  const [jobResult, collectionResult] = await Promise.all([
+    supabase.from("zip_jobs").update({
       status: "failed",
       last_error: String(error),
       updated_at: new Date().toISOString(),
-    })
-    .eq("id", jobId);
+    }).eq("id", jobId),
+    supabase.from("document_collections").update({ zip_status: "failed" }).eq("id", collectionId),
+  ]);
+  if (jobResult.error) console.error("Could not mark ZIP job failed", jobResult.error);
+  if (collectionResult.error) console.error("Could not mark collection ZIP failed", collectionResult.error);
 }
 
 async function completeJob(jobId: string) {
-  await supabase
+  const { error } = await supabase
     .from("zip_jobs")
     .update({
       status: "ready",
@@ -117,16 +104,19 @@ async function completeJob(jobId: string) {
       updated_at: new Date().toISOString(),
     })
     .eq("id", jobId);
+  if (error) throw error;
 }
 
 async function appendDocument(
   archive: archiver.Archiver,
   document: ZipDocument,
-  onProgress: (bytes: number) => void
+  onProgress: (bytes: number) => void,
+  signal: AbortSignal
 ): Promise<void> {
   const response = await fetch(
-    `${SUPABASE_URL}/storage/v1/object/${document.bucket}/${document.path}`,
+    `${SUPABASE_URL}/storage/v1/object/${document.bucket}/${encodeStoragePath(document.path)}`,
     {
+      signal,
       headers: {
         Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
       },
@@ -154,56 +144,10 @@ async function appendDocument(
     },
   });
 
-  archive.append(
-    nodeStream.pipe(progressStream),
-    {
-      name: document.zipPath,
-    }
-  );
-}
-
-async function loadCollectionRelationships(collectionId: string) {
-  const { data: collection, error: collectionError } = await supabase
-    .from("document_collections")
-    .select(`
-    id,
-    collection_company_documents(company_document_id),
-    collection_worker_document_types(worker_document_type_id),
-    collection_workers(worker_id)
-  `)
-    .eq("id", collectionId)
-    .single();
-
-  if (collectionError) {
-    throw collectionError;
-  }
-
-  if (!collection) {
-    throw new Error(`Collection '${collectionId}' not found.`);
-  }
-
-  const companyDocumentIds =
-    collection.collection_company_documents.map(
-      (x: { company_document_id: string }) => x.company_document_id
-    );
-
-  const workerIds =
-    collection.collection_workers.map(
-      (x: { worker_id: string }) => x.worker_id
-    );
-
-  const workerDocumentTypeIds =
-    collection.collection_worker_document_types.map(
-      (x: { worker_document_type_id: string }) =>
-        x.worker_document_type_id
-    );
-
-  return {
-    collectionId,
-    companyDocumentIds,
-    workerIds,
-    workerDocumentTypeIds,
-  };
+  archive.append(progressStream, { name: document.zipPath });
+  // Backpressure keeps each download bounded; pipeline propagates source
+  // and transform failures instead of leaving an incomplete entry hanging.
+  await pipeline(nodeStream, progressStream, { signal });
 }
 
 async function generateZip(job: ZipJob) {
@@ -211,67 +155,13 @@ async function generateZip(job: ZipJob) {
   const collectionId = job.collection_id;
 
   console.log(`[${job.id}] Generating ZIP for collection ${collectionId}`);
-  const relationships = await loadCollectionRelationships(collectionId);
+  const { error: processingError } = await supabase
+    .from("document_collections")
+    .update({ zip_status: "processing" })
+    .eq("id", collectionId);
+  if (processingError) throw processingError;
 
-  //
-  // Load documents
-  //
-  const { data: companyDocs, error: companyError } =
-    await supabase.schema("public").rpc("get_active_company_documents", {
-      company_document_ids: relationships.companyDocumentIds,
-    });
-
-  if (companyError) throw companyError;
-
-  const { data: workerDocs, error: workerError } =
-    await supabase.schema("public").rpc("get_active_worker_documents", {
-      worker_ids: relationships.workerIds,
-      worker_document_type_ids: relationships.workerDocumentTypeIds,
-    });
-
-  if (workerError) throw workerError;
-
-  const { data: uploadedDocs, error: uploadedError } = await supabase
-    .from("collection_uploaded_documents")
-    .select("file_name,file_path,file_size")
-    .eq("document_collection_id", collectionId);
-
-  if (uploadedError) throw uploadedError;
-
-  const documents: ZipDocument[] = [];
-
-  for (const doc of companyDocs ?? []) {
-    documents.push({
-      bucket: BUCKET,
-      path: doc.file_path,
-      zipPath: `company-documents/${sanitize(doc.document_type_name)}/${doc.file_name}`,
-      size: doc.file_size ?? 0,
-    });
-  }
-
-  for (const doc of workerDocs ?? []) {
-    documents.push({
-      bucket: BUCKET,
-      path: doc.file_path,
-      zipPath: `workers/${sanitize(doc.worker_name)}/${sanitize(
-        doc.document_type_name
-      )}/${doc.file_name}`,
-      size: doc.file_size ?? 0,
-    });
-  }
-
-  for (const doc of uploadedDocs ?? []) {
-    documents.push({
-      bucket: UPLOADED_BUCKET,
-      path: doc.file_path,
-      zipPath: `uploaded-documents/${doc.file_name}`,
-      size: doc.file_size ?? 0,
-    });
-  }
-
-  if (documents.length === 0) {
-    throw new Error("Collection contains no documents.");
-  }
+  const documents = await loadCollectionDocuments(supabase, collectionId);
 
   const totalBytes = documents.reduce((s, d) => s + d.size, 0);
 
@@ -306,14 +196,13 @@ async function generateZip(job: ZipJob) {
     },
   });
 
-  archive.pipe(output);
+  const controller = new AbortController();
+  // Register completion/error handling before the archive starts producing data.
+  const outputDone = pipeline(archive, output);
+  void outputDone.catch(() => controller.abort());
 
   archive.on("warning", (err) => {
     console.warn(err);
-  });
-
-  archive.on("error", (err) => {
-    throw err;
   });
 
   //
@@ -332,6 +221,7 @@ async function generateZip(job: ZipJob) {
   );
 
   let processedBytes = 0;
+  let archiveCompleted = false;
 
   try {
     //
@@ -351,7 +241,8 @@ async function generateZip(job: ZipJob) {
         (bytes) => {
           processedBytes += bytes;
           throttledProgress(processedBytes);
-        }
+        },
+        controller.signal
       );
     }
 
@@ -365,12 +256,9 @@ async function generateZip(job: ZipJob) {
       })
       .eq("id", job.id);
 
-    await archive.finalize();
-
-    await new Promise<void>((resolve, reject) => {
-      output.on("close", resolve);
-      output.on("error", reject);
-    });
+    await Promise.all([archive.finalize(), outputDone]);
+    archiveCompleted = true;
+    await throttledProgress.flush();
 
     //
     // Upload
@@ -412,26 +300,24 @@ async function generateZip(job: ZipJob) {
     //
     // Update collection
     //
-    await supabase
+    const { data: updatedCollection, error: collectionError } = await supabase
       .from("document_collections")
       .update({
         zip_status: "ready",
         zip_path: zipPath,
         zip_generated_at: new Date().toISOString(),
         zip_size: zipStats.size,
+        documents_count: documents.length,
       })
-      .eq("id", collectionId);
+      .eq("id", collectionId)
+      .select("id")
+      .maybeSingle();
+    if (collectionError) throw collectionError;
+    if (!updatedCollection) throw new Error("Collection no longer exists");
 
     //
     // Complete job
     //
-    await supabase
-      .from("zip_jobs")
-      .update({
-        stage: "completed",
-      })
-      .eq("id", job.id);
-
     await completeJob(job.id);
 
     console.log(
@@ -442,6 +328,12 @@ async function generateZip(job: ZipJob) {
     );
   } finally {
     clearInterval(heartbeatTimer);
+    if (!archiveCompleted) {
+      controller.abort();
+      archive.abort();
+      output.destroy();
+      await outputDone.catch(() => {});
+    }
     await throttledProgress.flush();
     await fs.promises.rm(tempZip, {
       force: true,
@@ -494,7 +386,7 @@ async function main() {
       await generateZip(job);
     } catch (err) {
       console.error(err);
-      await failJob(job.id, err);
+      await failJob(job.id, job.collection_id, err);
     } finally {
       currentJobId = null;
     }

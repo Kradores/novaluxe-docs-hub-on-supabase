@@ -8,7 +8,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 
-COPY tsconfig.json index.ts utils.ts ./
+COPY tsconfig.json index.ts utils.ts collection-documents.ts ./
 RUN npx tsc
 
 

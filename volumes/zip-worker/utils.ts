@@ -42,31 +42,34 @@ function throttleAsync<T extends unknown[]>(
   let lastCall = 0;
   let timeout: NodeJS.Timeout | null = null;
   let lastArgs: T | null = null;
+  let inFlight: Promise<void> = Promise.resolve();
+
+  const invoke = () => {
+    lastCall = Date.now();
+    timeout = null;
+    const args = lastArgs;
+    lastArgs = null;
+    if (args) {
+      // Serialize writes and consume the queued arguments once. A final
+      // flush waits for every progress write before the worker marks ready.
+      inFlight = inFlight.then(() => fn(...args)).catch((error) => {
+        console.error("Progress update failed:", error);
+      });
+    }
+  };
 
   const throttled = (...args: T) => {
     lastArgs = args;
-
     const now = Date.now();
 
-    const invoke = () => {
-      lastCall = Date.now();
-      timeout = null;
-
-      if (lastArgs) {
-        void fn(...lastArgs);
-      }
-    };
-
     if (now - lastCall >= delay) {
+      if (timeout) clearTimeout(timeout);
       invoke();
       return;
     }
 
     if (!timeout) {
-      timeout = setTimeout(
-        invoke,
-        delay - (now - lastCall)
-      );
+      timeout = setTimeout(invoke, delay - (now - lastCall));
     }
   };
 
@@ -75,10 +78,8 @@ function throttleAsync<T extends unknown[]>(
       clearTimeout(timeout);
       timeout = null;
     }
-
-    if (lastArgs) {
-      await fn(...lastArgs);
-    }
+    if (lastArgs) invoke();
+    await inFlight;
   };
 
   return throttled;
