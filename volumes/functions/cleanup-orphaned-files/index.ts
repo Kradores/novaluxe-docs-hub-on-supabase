@@ -1,64 +1,67 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 import { BUCKETS, cleanupBucket, type CleanupCounts } from "./cleanup.ts";
+import { runAuthorizedCleanup } from "../_shared/cleanup-auth.ts";
 
 const DRY_RUN = Deno.env.get("DRY_RUN") === "true";
 const MAX_DELETIONS = Number(Deno.env.get("MAX_DELETIONS_PER_BUCKET")) || 500;
 const MIN_FILE_AGE_HOURS = Number(Deno.env.get("MIN_FILE_AGE_HOURS")) || 24;
 
-Deno.serve(async () => {
+Deno.serve((request) => {
   const supabase = createClient(
     Deno.env.get("SUPABASE_URL")!,
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
   );
 
-  const now = Date.now();
-  const minAgeMs = MIN_FILE_AGE_HOURS * 60 * 60 * 1000;
+  return runAuthorizedCleanup(request, supabase, "cleanup-orphaned-files", DRY_RUN, async () => {
+    const now = Date.now();
+    const minAgeMs = MIN_FILE_AGE_HOURS * 60 * 60 * 1000;
 
-  const summary: Record<string, CleanupCounts> = {};
-  const failedBuckets: string[] = [];
+    const summary: Record<string, CleanupCounts> = {};
+    const failedBuckets: string[] = [];
 
-  for (const bucket of Object.keys(BUCKETS)) {
-    try {
-      const counts = await cleanupBucket(supabase, bucket, {
-        now,
-        minAgeMs,
-        maxDeletions: MAX_DELETIONS,
-        dryRun: DRY_RUN,
-      });
-      summary[bucket] = counts;
+    for (const bucket of Object.keys(BUCKETS)) {
+      try {
+        const counts = await cleanupBucket(supabase, bucket, {
+          now,
+          minAgeMs,
+          maxDeletions: MAX_DELETIONS,
+          dryRun: DRY_RUN,
+        });
+        summary[bucket] = counts;
 
-      await logCleanup(supabase, {
-        bucket,
-        ...counts,
-        dryRun: DRY_RUN,
-        minAge: MIN_FILE_AGE_HOURS,
-        maxDeletions: MAX_DELETIONS,
-      });
-    } catch (error) {
-      console.error(`Cleanup failed for bucket '${bucket}':`, error);
-      failedBuckets.push(bucket);
+        await logCleanup(supabase, {
+          bucket,
+          ...counts,
+          dryRun: DRY_RUN,
+          minAge: MIN_FILE_AGE_HOURS,
+          maxDeletions: MAX_DELETIONS,
+        });
+      } catch (error) {
+        console.error(`Cleanup failed for bucket '${bucket}':`, error);
+        failedBuckets.push(bucket);
+      }
     }
-  }
 
-  return new Response(
-    JSON.stringify(
+    return new Response(
+      JSON.stringify(
+        {
+          status: failedBuckets.length > 0 ? "error" : "ok",
+          dryRun: DRY_RUN,
+          minFileAgeHours: MIN_FILE_AGE_HOURS,
+          maxDeletionsPerBucket: MAX_DELETIONS,
+          summary,
+          failedBuckets,
+        },
+        null,
+        2,
+      ),
       {
-        status: failedBuckets.length > 0 ? "error" : "ok",
-        dryRun: DRY_RUN,
-        minFileAgeHours: MIN_FILE_AGE_HOURS,
-        maxDeletionsPerBucket: MAX_DELETIONS,
-        summary,
-        failedBuckets,
+        status: failedBuckets.length > 0 ? 500 : 200,
+        headers: { "Content-Type": "application/json" },
       },
-      null,
-      2,
-    ),
-    {
-      status: failedBuckets.length > 0 ? 500 : 200,
-      headers: { "Content-Type": "application/json" },
-    },
-  );
+    );
+  });
 });
 
 const logCleanup = async (
